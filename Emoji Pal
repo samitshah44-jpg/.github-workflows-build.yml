@@ -1,0 +1,221 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Write source
+        run: |
+          mkdir -p app/src/main/java/com/emojipal app/src/main/res/xml
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.emojipal'
+            compileSdk 35
+            defaultConfig { applicationId 'com.emojipal'; minSdk 26; targetSdk 35; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/></intent>
+            </queries>
+            <application android:label="Emoji Pal" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".PalService" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/pal"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/pal.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+            android:accessibilityEventTypes="typeWindowStateChanged|typeViewClicked"
+            android:accessibilityFeedbackType="feedbackGeneric"
+            android:canRetrieveWindowContent="true"/>
+          EOF
+          cat > app/src/main/java/com/emojipal/MainActivity.java <<'EOF'
+          package com.emojipal;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          public class MainActivity extends Activity {
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              Button btn = new Button(this);
+              btn.setText("Turn on Emoji Pal in Accessibility");
+              btn.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+              setContentView(btn);
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/emojipal/PalService.java <<'EOF'
+          package com.emojipal;
+          import android.accessibilityservice.AccessibilityService;
+          import android.animation.*;
+          import android.content.Intent;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.PixelFormat;
+          import android.graphics.Rect;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.*;
+          import android.view.accessibility.*;
+          import android.widget.TextView;
+          import java.util.*;
+
+          public class PalService extends AccessibilityService {
+            private WindowManager wm;
+            private WindowManager.LayoutParams lp;
+            private TextView face;
+            private ValueAnimator move;
+            private String home = "";
+            private final Handler handler = new Handler(Looper.getMainLooper());
+            private final Random random = new Random();
+
+            private final Runnable wander = new Runnable() {
+              public void run() {
+                List<AccessibilityNodeInfo> icons = new ArrayList<>();
+                find(getRootInActiveWindow(), icons);
+                if (!icons.isEmpty()) visit(icons.get(random.nextInt(icons.size())));
+                handler.postDelayed(this, 6000);
+              }
+            };
+
+            @Override protected void onServiceConnected() {
+              ResolveInfo r = getPackageManager().resolveActivity(
+                  new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0);
+              if (r != null) home = r.activityInfo.packageName;
+              wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+              face = new TextView(this);
+              face.setText("😊");
+              face.setTextSize(36);
+              face.setGravity(Gravity.CENTER);
+              int size = (int) (72 * getResources().getDisplayMetrics().density);
+              lp = new WindowManager.LayoutParams(size, size,
+                  WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                  PixelFormat.TRANSLUCENT);
+              lp.gravity = Gravity.TOP | Gravity.START;
+              lp.y = 300;
+              face.setOnTouchListener(new View.OnTouchListener() {
+                float dx, dy, sx, sy;
+                public boolean onTouch(View v, MotionEvent e) {
+                  if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    if (move != null) move.cancel();
+                    sx = e.getRawX(); sy = e.getRawY();
+                    dx = lp.x - sx; dy = lp.y - sy;
+                  } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                    lp.x = (int) (e.getRawX() + dx); lp.y = (int) (e.getRawY() + dy);
+                    wm.updateViewLayout(face, lp);
+                  } else if (e.getAction() == MotionEvent.ACTION_UP
+                      && Math.hypot(e.getRawX() - sx, e.getRawY() - sy) < 20) {
+                    react("🥰");
+                  }
+                  return true;
+                }
+              });
+              face.setVisibility(View.GONE);
+              wm.addView(face, lp);
+              ObjectAnimator bob = ObjectAnimator.ofFloat(face, "translationY", -8f, 8f);
+              bob.setDuration(900);
+              bob.setRepeatCount(ValueAnimator.INFINITE);
+              bob.setRepeatMode(ValueAnimator.REVERSE);
+              bob.start();
+            }
+
+            @Override public void onAccessibilityEvent(AccessibilityEvent e) {
+              if (face == null) return;
+              if (e.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                AccessibilityNodeInfo root = getRootInActiveWindow();
+                if (root == null) return;
+                boolean onHome = home.contentEquals(String.valueOf(root.getPackageName()));
+                face.setVisibility(onHome ? View.VISIBLE : View.GONE);
+                handler.removeCallbacks(wander);
+                if (onHome) handler.postDelayed(wander, 2000);
+              } else if (home.contentEquals(String.valueOf(e.getPackageName()))) {
+                react(mood(e.getText() + " " + e.getContentDescription()));
+              }
+            }
+
+            private void find(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> out) {
+              if (n == null) return;
+              Rect b = new Rect();
+              n.getBoundsInScreen(b);
+              int w = getResources().getDisplayMetrics().widthPixels;
+              if (n.isClickable() && n.isVisibleToUser() && b.width() < w / 3 && b.height() < w / 2
+                  && (n.getText() != null || n.getContentDescription() != null)) out.add(n);
+              for (int i = 0; i < n.getChildCount(); i++) find(n.getChild(i), out);
+            }
+
+            private void visit(AccessibilityNodeInfo icon) {
+              Rect b = new Rect();
+              icon.getBoundsInScreen(b);
+              int x0 = lp.x, y0 = lp.y;
+              int x1 = b.centerX() - lp.width / 2, y1 = Math.max(0, b.top - lp.height / 2);
+              if (move != null) move.cancel();
+              move = ValueAnimator.ofFloat(0f, 1f);
+              move.setDuration(900);
+              move.addUpdateListener(a -> {
+                float t = (float) a.getAnimatedValue();
+                lp.x = (int) (x0 + (x1 - x0) * t);
+                lp.y = (int) (y0 + (y1 - y0) * t - Math.sin(Math.PI * t) * 150);
+                wm.updateViewLayout(face, lp);
+              });
+              move.start();
+              react(mood(icon.getText() + " " + icon.getContentDescription()));
+            }
+
+            private String mood(String name) {
+              String[][] moods = {
+                {"camera|photo|gallery", "📸"}, {"music|spotify", "🎧"}, {"youtube|netflix|video", "🍿"},
+                {"message|whatsapp|chat|telegram", "💬"}, {"mail", "📬"}, {"map", "🧭"},
+                {"game|play", "🎮"}, {"phone|contact", "📞"}, {"clock|calendar", "⏰"},
+                {"setting", "🤓"}, {"bank|pay|wallet", "🤑"}, {"instagram|facebook|tiktok", "😎"}};
+              String s = name.toLowerCase(Locale.ROOT);
+              for (String[] m : moods)
+                for (String key : m[0].split("\\|"))
+                  if (s.contains(key)) return m[1];
+              String[] other = {"😊", "😜", "🤔", "😴", "🤩"};
+              return other[random.nextInt(other.length)];
+            }
+
+            private void react(String emoji) {
+              face.setText(emoji);
+              face.setScaleX(0.4f);
+              face.setScaleY(0.4f);
+              face.animate().scaleX(1f).scaleY(1f).rotationBy(360f).setDuration(600).start();
+            }
+
+            @Override public void onInterrupt() {}
+
+            @Override public boolean onUnbind(Intent i) {
+              handler.removeCallbacks(wander);
+              if (face != null) wm.removeView(face);
+              face = null;
+              return false;
+            }
+          }
+          EOF
+      - run: gradle :app:assembleDebug --no-daemon
+      - run: |
+          cp app/build/outputs/apk/debug/app-debug.apk EmojiPal.apk
+          gh release create "v$GITHUB_RUN_NUMBER" EmojiPal.apk --repo "$GITHUB_REPOSITORY" --title "Emoji Pal $GITHUB_RUN_NUMBER"
+        env:
+          GH_TOKEN: ${{ github.token }}
